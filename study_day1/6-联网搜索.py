@@ -29,5 +29,4 @@ completion = client.chat.completions.create(
     )
 
 if __name__ == '__main__':
-    print(completion.model_dump_json())
-
+    print(completion.choices[0].message.content)

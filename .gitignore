@@ -1,0 +1,11 @@
+# 环境变量（含 API Key，不要提交）
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+
+# 生成的天气页面
+study_day1/weather_output/
