@@ -3,11 +3,12 @@
 和风天气 + 通义千问 Function Call 示例
 
 流程：
-1. 用户输入城市（命令行参数或交互输入）
+1. 用户在网页顶部输入城市（默认北京），或通过命令行参数指定
 2. 通义千问通过 function call 决定调用 get_current_weather
 3. get_current_weather 调用和风天气 API：
    GeoAPI 城市搜索 -> 实时天气 + 7 天预报 + 空气质量
-4. 把天气数据渲染成本地 HTML 页面并自动用浏览器打开
+4. 页面同时展示大模型返回的天气回答和天气卡片（和风天气数据），
+   静态模式会把页面写入本地 HTML 并自动用浏览器打开
 
 运行前在项目根目录 .env 中配置：
 
@@ -19,6 +20,9 @@
 
     # 可选：用 JWT 代替 API Key
     # QWEATHER_JWT=你的 JWT Token
+
+    # 通义千问（DashScope）API Key，用于 function call；不配置则直接查天气
+    DASHSCOPE_API_KEY=你的 DashScope API Key
 
 注意：和风天气旧的公共域名（devapi / geoapi / api.qweather.com）已停用，
 必须使用账号专属的 API Host。GeoAPI 路径为 /geo/v2/city/lookup。
@@ -36,6 +40,7 @@ import json
 import os
 import re
 import sys
+import time
 import webbrowser
 from datetime import datetime
 from html import escape as html_escape
@@ -57,6 +62,9 @@ load_dotenv(BASE_DIR.parent / ".env")
 # ---------------------------------------------------------------------------
 DASHSCOPE_API_KEY = os.environ.get("DASHSCOPE_API_KEY", "").strip()
 dashscope.api_key = DASHSCOPE_API_KEY
+
+# 调用大模型使用的模型名
+DASHSCOPE_MODEL = "qwen-max"
 
 QWEATHER_API_KEY = os.environ.get("QWEATHER_API_KEY", "").strip()
 QWEATHER_JWT = os.environ.get("QWEATHER_JWT", "").strip()
@@ -93,6 +101,18 @@ _MISSING_CREDENTIALS_MSG = (
 
 class WeatherAPIError(RuntimeError):
     """和风天气接口调用失败。"""
+
+
+_WARNED_NO_LLM = False
+
+
+def _warn_missing_llm() -> None:
+    """未配置 DASHSCOPE_API_KEY 时只提示一次，避免每次刷新页面都刷屏。"""
+    global _WARNED_NO_LLM
+    if _WARNED_NO_LLM:
+        return
+    _WARNED_NO_LLM = True
+    print("[提示] 未配置 DASHSCOPE_API_KEY，跳过 function call，直接查询天气。")
 
 
 # ---------------------------------------------------------------------------
@@ -281,11 +301,17 @@ def _summary_for_model(data: dict) -> dict:
     }
 
 
-def get_current_weather(location, unit="摄氏度"):
-    """Function Call 调用的天气函数，返回给大模型的 JSON 字符串。"""
+def get_current_weather(location, unit="摄氏度", store: dict | None = None):
+    """Function Call 调用的天气函数，返回给大模型的 JSON 字符串。
+
+    store 用于把完整天气数据回传给调用方；并发请求时各用各的 store，
+    避免共享全局变量导致数据串台。
+    """
     data = get_weather(location)
     data["unit"] = "fahrenheit" if _is_fahrenheit(unit) else "celsius"
 
+    if store is not None:
+        store.update(data)
     _LAST_WEATHER.clear()
     _LAST_WEATHER.update(data)
     return json.dumps(_summary_for_model(data), ensure_ascii=False)
@@ -317,17 +343,54 @@ functions = [
 ]
 
 
+def _short(text, limit: int = 160) -> str:
+    """把多行内容压成一行，便于在控制台观察。"""
+    if text is None:
+        return ""
+    text = str(text).replace("\r", "").replace("\n", " ")
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
 def get_response(messages):
+    print(f"\n[LLM] >>> 调用通义千问 model={DASHSCOPE_MODEL}，messages={len(messages)} 条")
+
+    started = time.perf_counter()
     try:
-        return dashscope.Generation.call(
-            model="qwen-max",
+        response = dashscope.Generation.call(
+            model=DASHSCOPE_MODEL,
             messages=messages,
             functions=functions,
             result_format="message",
         )
     except Exception as exc:  # noqa: BLE001 - 演示代码，统一兜底
-        print(f"[提示] 通义千问调用出错：{exc}")
+        print(f"[LLM] !!! 调用失败（耗时 {time.perf_counter() - started:.2f}s）：{exc}")
         return None
+
+    elapsed = time.perf_counter() - started
+    status = getattr(response, "status_code", None)
+    request_id = getattr(response, "request_id", None)
+    usage = getattr(response, "usage", None)
+    input_tokens = getattr(usage, "input_tokens", None) if usage else None
+    output_tokens = getattr(usage, "output_tokens", None) if usage else None
+
+    choices = getattr(getattr(response, "output", None), "choices", None)
+    message = choices[0].message if choices else None
+    function_call = getattr(message, "function_call", None) if message else None
+
+    print(
+        f"[LLM] <<< 响应 status={status} request_id={request_id} "
+        f"耗时={elapsed:.2f}s tokens={input_tokens}/{output_tokens}"
+    )
+    if function_call:
+        print(
+            f"[LLM]     模型决定调用函数："
+            f"{_function_call_field(function_call, 'name')}"
+            f"({_function_call_field(function_call, 'arguments')})"
+        )
+    elif message is not None:
+        print(f"[LLM]     模型直接回答：{_short(getattr(message, 'content', None))}")
+
+    return response
 
 
 def _function_call_field(function_call, key):
@@ -345,9 +408,12 @@ def run_conversation(query, fallback_location=None):
     第二个返回值是 None，由调用方直接查询和风天气兜底。
     """
     messages = [{"role": "user", "content": query}]
+    weather_box: dict = {}
+    print(f"\n[LLM] 用户问题：{query}")
 
     response = get_response(messages)
     if response is None or not getattr(response, "output", None):
+        print("[LLM] !!! 首次响应为空，function call 流程中止")
         raise RuntimeError("获取首次响应失败")
 
     message = response.output.choices[0].message
@@ -355,27 +421,34 @@ def run_conversation(query, fallback_location=None):
 
     function_call = getattr(message, "function_call", None)
     if not function_call:
+        print("[LLM] 模型没有触发函数调用，直接返回回答（本次不使用和风天气数据）")
         return getattr(message, "content", None) or "", None
 
     tool_name = _function_call_field(function_call, "name")
     raw_arguments = _function_call_field(function_call, "arguments") or "{}"
     arguments = json.loads(raw_arguments)
-    print(f"[Function Call] {tool_name}({arguments})")
+    print(f"[Tool] 调用函数 {tool_name}({arguments})")
 
     tool_response = get_current_weather(
         location=arguments.get("location") or fallback_location or query,
         unit=arguments.get("unit"),
+        store=weather_box,
     )
+    print(f"[Tool] 和风天气返回：{_short(tool_response, 220)}")
     messages.append(
         {"role": "function", "name": tool_name, "content": tool_response}
     )
 
+    print("[LLM] 第二轮：把函数结果交回模型生成最终回答")
     response = get_response(messages)
     if response is None or not getattr(response, "output", None):
+        print("[LLM] !!! 第二次响应为空，function call 流程中止")
         raise RuntimeError("获取第二次响应失败")
 
     message = response.output.choices[0].message
-    return getattr(message, "content", None) or "", dict(_LAST_WEATHER)
+    answer = getattr(message, "content", None) or ""
+    print(f"[LLM] 最终回答：{_short(answer, 220)}")
+    return answer, weather_box or dict(_LAST_WEATHER)
 
 
 def get_weather_with_llm(city: str):
@@ -387,6 +460,7 @@ def get_weather_with_llm(city: str):
     weather = None
 
     if DASHSCOPE_API_KEY:
+        print(f"[LLM] 开始处理城市：{city}")
         try:
             answer, weather = run_conversation(
                 f"{city}的天气怎么样？", fallback_location=city
@@ -396,11 +470,16 @@ def get_weather_with_llm(city: str):
         except Exception as exc:  # noqa: BLE001 - 大模型失败不影响天气查询
             print(f"[提示] 大模型调用失败，改为直接查询和风天气：{exc}")
     else:
-        print("[提示] 未配置 DASHSCOPE_API_KEY，跳过 function call，直接查询天气。")
+        _warn_missing_llm()
 
     if not weather:
-        get_current_weather(city)
-        weather = dict(_LAST_WEATHER)
+        # 大模型没有触发 function call 时，回答并不是基于和风天气数据，
+        # 丢掉这段回答，只用真实天气数据渲染页面
+        print(f"[Weather] 直接查询和风天气：{city}")
+        box: dict = {}
+        get_current_weather(city, store=box)
+        weather = box
+        answer = None
 
     return answer, weather
 
@@ -419,6 +498,16 @@ def _text(value, fallback="--") -> str:
     if value is None or str(value).strip() == "":
         return fallback
     return html_escape(str(value))
+
+
+def _render_answer(answer: str | None) -> str:
+    """把大模型返回的纯文本渲染成安全的 HTML（支持 **加粗** 与换行）。"""
+    if not answer or not str(answer).strip():
+        return ""
+    text = html_escape(str(answer).strip())
+    text = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", text)
+    paragraphs = [line.strip() for line in text.splitlines() if line.strip()]
+    return "".join(f"<p>{line}</p>" for line in paragraphs)
 
 
 def _weekday_label(fx_date: str, index: int) -> str:
@@ -645,8 +734,9 @@ def render_html(
     city_input: str | None = None,
     error: str | None = None,
     show_search: bool = True,
+    ai_answer: str | None = None,
 ) -> str:
-    """把天气数据（或错误信息）渲染成完整的 HTML 页面。"""
+    """把天气数据（或错误信息）和大模型回答渲染成完整的 HTML 页面。"""
     weather = weather or {}
     city = weather.get("city", {})
     now = weather.get("now", {})
@@ -705,6 +795,21 @@ def render_html(
     else:
         search_html = f'<div class="search-static">当前城市：{search_value}</div>'
 
+    answer_html = _render_answer(ai_answer)
+    ai_section = ""
+    if answer_html and not error:
+        ai_section = f"""
+  <section class="assistant glass">
+    <div class="assistant-head">
+      <span class="assistant-avatar" aria-hidden="true">AI</span>
+      <div>
+        <div class="assistant-title">AI 天气助手</div>
+        <div class="assistant-sub">通义千问 · 通过 function call 调用和风天气</div>
+      </div>
+    </div>
+    <div class="assistant-body">{answer_html}</div>
+  </section>"""
+
     if error:
         page_title = f"{search_value} · 查询失败"
         main_sections = f"""
@@ -739,7 +844,7 @@ def render_html(
     </div>
     <div class="metrics">{metrics_html}</div>
   </section>
-
+{ai_section}
   <section class="forecast glass">
     <div class="section-head">
       <h2>未来 7 天</h2>
@@ -1022,6 +1127,33 @@ def render_html(
       color: var(--text-2);
     }
 
+    .assistant { padding: 20px 26px 22px; }
+    .assistant-head { display: flex; align-items: center; gap: 12px; }
+    .assistant-avatar {
+      display: grid;
+      place-items: center;
+      flex: none;
+      width: 34px;
+      height: 34px;
+      border-radius: 12px;
+      background: var(--accent);
+      color: #0b1220;
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+    }
+    .assistant-title { font-size: 14px; font-weight: 650; }
+    .assistant-sub { margin-top: 2px; font-size: 11.5px; color: var(--text-2); }
+    .assistant-body {
+      margin-top: 14px;
+      font-size: 14.5px;
+      line-height: 1.7;
+      color: var(--text);
+    }
+    .assistant-body p { margin: 0 0 8px; }
+    .assistant-body p:last-child { margin-bottom: 0; }
+    .assistant-body strong { font-weight: 650; }
+
     .forecast { padding: 24px 30px 28px; }
     .section-head {
       display: flex;
@@ -1141,7 +1273,7 @@ def render_html(
       .app { padding: 18px 14px 32px; }
       .topbar { gap: 12px; }
       .search { width: 100%; }
-      .hero, .forecast { padding: 20px 18px 22px; border-radius: 20px; }
+      .hero, .forecast, .assistant { padding: 20px 18px 22px; border-radius: 20px; }
       .error-card { padding: 28px 18px 32px; }
       .hero-main { gap: 16px; }
       .temp { letter-spacing: -2px; }
@@ -1184,7 +1316,12 @@ def render_error_html(city: str, message: str) -> str:
     return render_html(city_input=city, error=message)
 
 
-def save_html(weather: dict, city_hint: str, show_search: bool = True) -> Path:
+def save_html(
+    weather: dict,
+    city_hint: str,
+    show_search: bool = True,
+    ai_answer: str | None = None,
+) -> Path:
     """把渲染结果写入 weather_output 目录，返回文件路径。"""
     output_dir = BASE_DIR / "weather_output"
     output_dir.mkdir(exist_ok=True)
@@ -1193,7 +1330,12 @@ def save_html(weather: dict, city_hint: str, show_search: bool = True) -> Path:
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     path = output_dir / f"weather_{safe_city}_{timestamp}.html"
     path.write_text(
-        render_html(weather, city_input=city_hint, show_search=show_search),
+        render_html(
+            weather,
+            city_input=city_hint,
+            show_search=show_search,
+            ai_answer=ai_answer,
+        ),
         encoding="utf-8",
     )
     return path
@@ -1223,8 +1365,9 @@ class WeatherRequestHandler(BaseHTTPRequestHandler):
         city = requested or self.default_city
 
         try:
-            weather = get_weather(city)
-            page = render_html(weather, city_input=city)
+            # 走大模型 function call，页面同时展示模型回答和天气卡片
+            answer, weather = get_weather_with_llm(city)
+            page = render_html(weather, city_input=city, ai_answer=answer)
         except WeatherAPIError as exc:
             print(f"[server] 查询 {city} 失败：{exc}")
             page = render_error_html(city, str(exc))
@@ -1306,7 +1449,7 @@ def run_static(city: str, open_browser: bool) -> None:
     """原来的单次运行模式：生成一个静态 HTML 文件。"""
     try:
         answer, weather = get_weather_with_llm(city)
-        path = save_html(weather, city, show_search=False)
+        path = save_html(weather, city, show_search=False, ai_answer=answer)
     except WeatherAPIError as exc:
         print(f"查询失败：{exc}")
         sys.exit(1)
@@ -1334,10 +1477,14 @@ def main():
     args = parser.parse_args()
 
     if args.static:
+        print(f"正在生成静态 HTML 文件（城市：{args.city}）...")
         run_static(args.city, open_browser=not args.no_open)
     else:
+        print(f"正在启动本地服务（端口：{args.port}，城市：{args.city}）...")
         serve(args.port, args.city, open_browser=not args.no_open)
 
 
 if __name__ == "__main__":
     main()
+
+
